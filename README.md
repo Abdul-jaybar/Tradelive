@@ -1,0 +1,106 @@
+# Colony: a survival-driven pump.fun agent swarm
+
+A network of specialised trading agents that share **one treasury** (default 1 SOL).
+They have one goal: grow it. If the treasury falls to the **death floor**, every
+agent dies. The colony liquidates, writes a tombstone and refuses to trade again.
+
+> **Read this first.** Nothing here is risk-free, and no software can make memecoin
+> trading risk-free. Most pump.fun tokens go to zero, and rugs can happen within one
+> block, faster than any stop-loss. What this system does is **bound** the risk: you
+> decide the most you can lose (starting capital minus death floor), and the agents
+> are built to survive inside that bound. In simulation the colony survives but roughly
+> breaks even (see below). It has **not** been shown to make money on mainnet.
+> Paper-trade it on live data for a long time before you consider real SOL.
+
+## The agent network
+
+| Agent | Job | Power |
+|---|---|---|
+| **Scout** | Watches every launch and decides when a token has enough history to judge | - |
+| **Scam Detector** | Immune system: dev dumps, serial launchers, bundled launches, holder concentration, wash trading, copycats, mint/freeze authority (RPC), RugCheck, learned dev blacklist. Also watches held tokens live and sounds the alarm when insiders sell | **Veto**, which no reputation can remove |
+| **Technical Analysts** (3 competing variants) | Buy/sell pressure, unique-buyer growth, net SOL flow, momentum vs. overextension, bonding-curve sweet spot | Vote |
+| **Whale Watcher** | Early-buyer retention, large sells, whale-dominated buying, smart wallets you list | Vote |
+| **Sentiment Scout** | Socials in token metadata, optional X/Twitter mention counts. Abstains when blind | Vote |
+| **Risk Manager** | Decides *if* and *how much*. Fear grows as health falls: smaller sizes, a higher bar, fewer positions | **Final say on every buy** |
+| **Position Manager** | Stop loss, take-profit ladder, trailing stop, breakeven stop, max hold, stale exits | Sells |
+| **Overseer** | Survival instinct: health, daily loss limit (hibernation), losing-streak cooldown, **death** | Kill switch |
+
+### How they work together
+1. The Scout flags a token. Every analyst votes (`score -1..1`, `confidence 0..1`, optional veto).
+2. The **Council** combines alpha votes, weighting each by **reputation**. Any veto kills the trade.
+   If the Scam Detector can't see (API failure), the colony never trades blind.
+3. The Risk Manager sizes the trade from the tightest of several caps. It can still say no.
+4. The Position Manager guards the position. The Scam Detector watches it tick by tick.
+
+### How the network develops
+- **ShadowBook:** every judged token, bought *or not*, is re-checked 5 minutes later.
+  Agents whose calls beat the colony average gain reputation; the rest lose it.
+- **Evolution:** every 40 reviews, the worst Technical Analyst (if it is clearly worse)
+  dies and is replaced by a **mutated copy of the best one** (`tech_g1`, `tech_g2`, ...).
+- **Memory:** devs behind rugs are blacklisted forever. Their next launch gets no trade
+  stream and an instant veto.
+- Reputations, genomes, blacklist and treasury persist in `data/state-<mode>.json`.
+
+### Survival rules (all in `colony/config.py`)
+| Rule | Default |
+|---|---|
+| Death floor | 0.5 SOL. The colony dies before losing more than half |
+| Risk per trade | 2.5% of equity, assuming 60% of a position can vanish in a rug |
+| Max per position / total exposure | 10% / 25% of equity |
+| Life buffer | One trade can never risk more than 1/3 of the distance to death |
+| Liquidity cap | ≤3% of the real SOL in the bonding curve |
+| Daily loss limit | -10% → hibernate until UTC midnight |
+| Losing streak | 4 losses → 30 min cooldown |
+| Fear | Size × (1-fear)², entry bar +0.30 at max fear, half the max positions when critical |
+| Costs | pump.fun fee, priority fees, slippage and data-stream fees all come out of the treasury |
+
+Reckless settings (exposure >50%, risk per trade >5%) are rejected at startup.
+
+## Run it
+
+```bash
+pip install -r requirements.txt
+cp .env.example .env
+
+python -m colony sim --hours 6 --seed 1   # offline adversarial market, takes seconds
+python -m colony paper                    # REAL pump.fun data, fake money
+python -m colony live                     # REAL money; needs explicit opt-in in .env
+python -m pytest -q                       # survival rules are tested
+```
+
+Paper mode needs a **PumpPortal API key** for per-token trade data (`COLONY_PUMPPORTAL_API_KEY`).
+Without one you only see launches, so the colony watches but never trades. Trade streams
+cost 0.01 SOL per 10k messages, and the colony charges that against its own treasury.
+Set `COLONY_RECORD_FEED=true` to record live data, then `python -m colony replay data/feed.jsonl`
+to re-test strategy changes on real history.
+
+Add good wallets (one per line) to `data/smart_wallets.txt` for the Whale Watcher.
+
+### Simulation results (5 seeds × 6h, adversarial market)
+The colony survived every run, with returns between **-6% and +3%**, exposure ≤10%, and
+roughly 50-115 trades per run. The simulator dumps *into* momentum on purpose, so this
+measures survival, not profit. Fees are a large drag on a 1 SOL bankroll.
+
+## Going live (if you insist)
+1. Paper-trade for weeks. Look at `data/journal-paper.jsonl`. Is it actually net positive after fees?
+2. Use a **fresh burner wallet**. Fund it with only what you can lose, plus about 0.05 SOL for gas.
+3. Set `COLONY_WALLET_PRIVATE_KEY` and `COLONY_LIVE_CONFIRMATION=I_ACCEPT_REAL_LOSSES`.
+4. Use a paid or free-tier RPC (Helius etc.). The public RPC will drop transactions.
+
+Live orders are built by PumpPortal's `trade-local` API and signed **locally**, so your key
+never leaves the machine. Fills are measured from on-chain balance changes. A dead colony
+leaves `data/TOMBSTONE-<mode>`; `--revive` starts a new generation.
+
+## Layout
+```
+colony/
+  colony.py          orchestrator: event loop, council, learning, life & death
+  learning.py        reputation-weighted council, shadow book
+  treasury.py        shared capital, positions, PnL
+  market.py          blackboard of live token state
+  agents/            scout, scam_detector, technicals, flow, sentiment,
+                     risk_manager, position_manager, overseer
+  data/              pumpportal feed (+replay), providers (RugCheck, RPC, X), simulator
+  execution/         paper (bonding-curve fills) and live (PumpPortal + solders)
+tests/
+```
