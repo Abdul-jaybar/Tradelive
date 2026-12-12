@@ -61,12 +61,14 @@ class Config:
     fear_threshold_boost: float = 0.30   # threshold increase at maximum fear
 
     # ---- exits ---------------------------------------------------------------
-    stop_loss_pct: float = 0.18
-    take_profits: str = "0.40:0.50,1.00:0.25"  # gain:fraction_of_original_to_sell
-    trailing_stop_pct: float = 0.20
+    # Hit-and-run: bank most of the position at the first target, the rest at the second,
+    # tight trailing in between, and never hold a coin for long.
+    stop_loss_pct: float = 0.15
+    take_profits: str = "0.25:0.70,0.50:0.30"  # gain:fraction_of_original_to_sell
+    trailing_stop_pct: float = 0.12
     breakeven_after_tp: bool = True
-    max_hold_seconds: int = 900
-    stale_seconds: int = 150
+    max_hold_seconds: int = 420
+    stale_seconds: int = 90
 
     # ---- discovery -----------------------------------------------------------
     observe_seconds: int = 40            # watch a token this long before judging it
@@ -96,7 +98,12 @@ class Config:
     dud_check_seconds: int = 90           # drop tokens with too little activity by then
     dud_min_trades: int = 6
     pumpportal_trade_url: str = "https://pumpportal.fun/api/trade-local"
-    rpc_url: str = "https://api.mainnet-beta.solana.com"
+    rpc_url: str = "https://api.mainnet-beta.solana.com"   # used for sending live transactions
+    # Comma-separated pools: list as many free keys/endpoints as you like; work is spread across them.
+    rpc_urls: str = ""                     # e.g. https://mainnet.helius-rpc.com/?api-key=A,https://...
+    rpc_rps_per_key: float = 8.0
+    twitter_bearer_tokens: str = field(default="", repr=False)
+    twitter_rps_per_key: float = 0.2
     use_rugcheck: bool = True
     use_rpc_checks: bool = True
     use_metadata: bool = True
@@ -111,6 +118,18 @@ class Config:
     live_confirmation: str = ""          # must equal I_ACCEPT_REAL_LOSSES
 
     status_interval_seconds: int = 30
+
+    # ---- telegram control --------------------------------------------------------------
+    telegram_bot_token: str = field(default="", repr=False)
+    telegram_allowed_chat_ids: str = ""    # comma-separated; nobody else can control the colony
+    telegram_status_every_seconds: int = 3600
+
+    # ---- strategy arena ----------------------------------------------------------------
+    arena_size: int = 8                    # competing virtual strategies
+    arena_round_seconds: int = 3600        # tournament length
+    arena_min_trades: int = 8              # a strategy needs this many trades to be ranked
+    arena_promote_margin: float = 0.02     # champion must beat live strategy by this (fitness)
+    arena_auto_promote: bool = True
 
     @classmethod
     def from_env(cls, **overrides) -> "Config":

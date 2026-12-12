@@ -53,16 +53,26 @@ async def main_async(args):
     colony = Colony(cfg, feed, revive=args.revive, seed=args.seed)
     if mode == "live":
         await check_live_wallet(cfg, colony)
+    tg = None
+    if cfg.telegram_bot_token and args.cmd in ("paper", "live"):
+        from .telegram import TelegramController
+        tg = TelegramController(cfg, colony)
+        colony.notifier = tg
+        tg.start()
     try:
         summary = await colony.run()
     finally:
+        if tg:
+            tg.send("🛑 Colony process stopped.")
+            await asyncio.sleep(2)
+            await tg.close()
         await feed.close()
         await colony.providers.close()
         await colony.executor.close()
 
     print("\n================ COLONY REPORT ================")
     for k in ("equity", "return_pct", "dead", "death_reason", "trades", "wins", "losses", "fees",
-              "max_exposure_pct", "peak_equity", "blacklisted_devs", "generation"):
+              "max_exposure_pct", "peak_equity", "blacklisted_devs", "generation", "promotions"):
         v = summary[k]
         print(f"{k:>18}: {v:.4f}" if isinstance(v, float) else f"{k:>18}: {v}")
     print(f"{'reputation':>18}: " + ", ".join(f"{a}={r:.2f}" for a, r in sorted(summary['reputation'].items(), key=lambda kv: -kv[1])))

@@ -18,6 +18,7 @@ from .agents.technicals import DEFAULT_GENOMES, TechnicalAnalyst, mutate
 from .clock import Clock
 from .data.providers import Providers
 from .execution.paper import PaperExecutor
+from .arena import Arena
 from .learning import Council, ShadowBook, ShadowEntry
 from .market import Market
 from .models import Position, Tick, TokenCreated, TradeEvent, Vote
@@ -69,6 +70,13 @@ class Colony:
         self.trades_opened = 0
         self.started_ts = 0.0
         self.data_messages_billed = 0
+        # ---- control surface (Telegram) ----
+        self.paused = False
+        self.liquidate_requested = False
+        self.stop_requested = False
+        self.notifier = None
+        self.overrides: dict = {}          # config changes from Telegram / arena promotions
+        self.arena = Arena(self, seed)
         self.decisions = 0
 
         prefix = cfg.mode
@@ -105,7 +113,7 @@ class Colony:
         try:
             async for ev in self.feed:
                 await self.handle(ev)
-                if self.treasury.dead and not self.treasury.positions and not self.tasks:
+                if (self.treasury.dead or self.stop_requested) and not self.treasury.positions and not self.tasks:
                     break
         finally:
             if self.tasks:
@@ -168,7 +176,11 @@ class Colony:
         for mint in list(self.treasury.positions):
             await self.manage(mint)
         self.review_shadows(now)
-        if not self.treasury.dead:
+        self.arena.tick()
+        if self.liquidate_requested and not self.treasury.positions:
+            self.liquidate_requested = False
+            self.notify("✅ all positions closed")
+        if not self.treasury.dead and not self.stop_requested:
             for mint in self.scout.ready(now):
                 if mint not in self.busy:
                     c = self._spawn(self.evaluate(mint))
@@ -212,6 +224,7 @@ class Colony:
             self.decisions += 1
             if any(v.veto for v in votes):
                 st.vetoed = True
+            self.arena.on_decision(st, decision.score, st.vetoed)
             self.shadow.add(ShadowEntry(now + self.cfg.shadow_horizon_seconds, mint, st.price, votes, decision.buy))
             if not decision.buy:
                 log.debug("pass %s: %s", st.info.symbol, decision.reason)
@@ -237,6 +250,8 @@ class Colony:
             log.info("BUY %-8s %.4f SOL | consensus %+.2f (thr %.2f) | %s | %s", st.info.symbol, fill.sol,
                      decision.score, decision.threshold, why,
                      "; ".join(f"{v.agent}: {v.reasons[0]}" for v in top))
+            self.notify(f"🟢 BUY {st.info.symbol} {fill.sol:.4f} SOL | consensus {decision.score:+.2f}\n"
+                        f"{why}\nhttps://pump.fun/coin/{mint}")
             self._journal({"event": "buy", "mint": mint, "symbol": st.info.symbol, "sol": fill.sol,
                            "score": decision.score, "votes": [vars(v) for v in votes], "ts": self.clock.now()})
         finally:
@@ -268,9 +283,12 @@ class Colony:
                                        self.clock.now(), reason)
             if rec is None:
                 log.info("SELL %-8s partial %.4f SOL | %s", pos.symbol, fill.sol, reason)
+                self.notify(f"🟡 PARTIAL {pos.symbol} +{fill.sol:.4f} SOL | {reason}")
                 return
             emoji = "+" if rec["pnl"] > 0 else "-"
             log.info("CLOSE %-7s %s%.4f SOL (%+.0f%%) | %s", pos.symbol, emoji, abs(rec["pnl"]), rec["ret"] * 100, reason)
+            self.notify(f"{'💰' if rec['pnl'] > 0 else '🔻'} CLOSE {pos.symbol} {rec['pnl']:+.4f} SOL "
+                        f"({rec['ret']:+.0%}) | {reason}\nequity {self.treasury.equity(self.market):.4f} SOL")
             self.council.learn_trade(rec["voters"], rec["ret"])
             self.council.prune({a.name for a in self.analysts})
             st = self.market.tokens.get(mint)
@@ -309,6 +327,7 @@ class Colony:
             self.council.reputation[child.name] = 1.0
             log.info("evolution: %s (rep %.2f) dies, %s born from %s (rep %.2f)",
                      worst.name, rw, child.name, best.name, rb)
+            self.notify(f"🧬 {worst.name} died (rep {rw:.2f}); {child.name} born from {best.name}")
 
     # ---- life & death ------------------------------------------------------------------
     def die(self, reason: str) -> None:
@@ -320,6 +339,26 @@ class Colony:
         log.critical("THE COLONY HAS DIED: %s. Liquidating and shutting down every agent.", reason)
         if self.persist:
             self.tombstone.write_text(reason + "\n")
+        self.notify(f"💀 THE COLONY HAS DIED\n{reason}\nLiquidating everything. Every agent is gone.")
+        self.save_state()
+
+    def notify(self, text: str) -> None:
+        if self.notifier is not None:
+            self.notifier.send(text)
+
+    def apply_override(self, key: str, value) -> None:
+        """Change a config value at runtime, keeping it only if the config stays valid."""
+        old = getattr(self.cfg, key)
+        setattr(self.cfg, key, type(old)(value) if not isinstance(old, bool) else str(value).lower() in ("1", "true", "yes", "on"))
+        try:
+            self.cfg.validate()
+        except ValueError:
+            setattr(self.cfg, key, old)
+            raise
+        self.overrides[key] = getattr(self.cfg, key)
+        if key in ("entry_threshold", "stop_loss_pct", "take_profits", "trailing_stop_pct", "max_hold_seconds"):
+            from .arena import Genome
+            self.arena.live.genome = Genome.from_config(self.cfg)
         self.save_state()
 
     # ---- reporting & persistence ---------------------------------------------------------
@@ -333,6 +372,21 @@ class Colony:
                  self.risk.fear() * 100, len(t.positions), t.wins, t.losses, t.fees_paid, t.data_cost,
                  len(self.market.tokens), ", ".join(f"{k} {v:.2f}" for k, v in reps[:6]))
 
+    def status_text(self) -> str:
+        t, m = self.treasury, self.market
+        eq = t.equity(m)
+        state = ("💀 DEAD" if t.dead else "⏸ PAUSED" if self.paused else
+                 "😴 HIBERNATING" if self.clock.now() < t.halted_until else
+                 "🧊 COOLDOWN" if self.clock.now() < t.cooldown_until else "🟢 ALIVE")
+        wr = t.wins / (t.wins + t.losses) if t.wins + t.losses else 0
+        return (f"{state} | {self.cfg.mode.upper()}\n"
+                f"Equity: {eq:.4f} SOL ({(eq / self.cfg.starting_capital_sol - 1) * 100:+.1f}%)\n"
+                f"Health: {t.health(m) * 100:.0f}% | Fear: {self.risk.fear() * 100:.0f}%\n"
+                f"Death floor: {self.cfg.death_floor_sol} SOL\n"
+                f"Open: {len(t.positions)} | W/L: {t.wins}/{t.losses} ({wr:.0%})\n"
+                f"Realized: {t.realized_pnl:+.4f} | Fees: {t.fees_paid:.4f} (data {t.data_cost:.4f})\n"
+                f"Watching {len(m.tokens)} tokens | {self.decisions} decisions")
+
     def summary(self) -> dict:
         t = self.treasury
         eq = t.equity(self.market)
@@ -342,6 +396,7 @@ class Colony:
                 "max_exposure_pct": t.max_exposure_seen * 100, "peak_equity": t.peak_equity,
                 "open_positions": len(t.positions), "blacklisted_devs": len(self.scam.blacklist),
                 "reputation": dict(self.council.reputation), "generation": self.generation,
+                "promotions": self.arena.promotions,
                 "history": t.history}
 
     def _journal(self, rec: dict) -> None:
@@ -354,7 +409,8 @@ class Colony:
             return
         data = {"treasury": self.treasury.state(), "reputation": self.council.reputation,
                 "genomes": {a.name: a.genome for a in self.techs}, "scam": self.scam.state(),
-                "generation": self.generation}
+                "generation": self.generation, "overrides": self.overrides, "paused": self.paused,
+                "arena": self.arena.state()}
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=1, default=str))
         tmp.replace(self.state_file)
@@ -363,6 +419,12 @@ class Colony:
         if not self.state_file.exists():
             return
         data = json.loads(self.state_file.read_text())
+        for k, v in data.get("overrides", {}).items():
+            if hasattr(self.cfg, k):
+                setattr(self.cfg, k, v)
+        self.overrides = data.get("overrides", {})
+        self.paused = data.get("paused", False)
+        self.arena.load(data.get("arena", {}))
         self.treasury.load(data.get("treasury", {}))
         self.council.reputation = data.get("reputation", {})
         if data.get("genomes"):

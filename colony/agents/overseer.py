@@ -13,6 +13,7 @@ class Overseer(Agent):
     def __init__(self, colony, name=None):
         super().__init__(colony, name)
         self.last_status = 0.0
+        self.last_push = 0.0
 
     def check(self) -> None:
         t, cfg, now = self.colony.treasury, self.cfg, self.now()
@@ -34,7 +35,12 @@ class Overseer(Agent):
             t.halted_until = now + 86400 - (now % 86400)   # until UTC midnight
             self.log.warning("daily loss limit hit (%.4f -> %.4f SOL): hibernating until tomorrow",
                              t.day_start_equity, eq)
+            self.colony.notify(f"😴 daily loss limit hit ({t.day_start_equity:.4f} → {eq:.4f} SOL). "
+                               "Hibernating until UTC midnight.")
 
         if now - self.last_status >= cfg.status_interval_seconds:
             self.last_status = now
             self.colony.report()
+        if now - self.last_push >= cfg.telegram_status_every_seconds:
+            self.last_push = now
+            self.colony.notify(self.colony.status_text())

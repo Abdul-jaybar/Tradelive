@@ -21,6 +21,8 @@ class RiskManager(Agent):
         t, now = self.colony.treasury, self.now()
         if t.dead:
             return False, "colony is dead"
+        if self.colony.paused or self.colony.stop_requested:
+            return False, "paused by operator"
         if now < t.halted_until:
             return False, "hibernating: daily loss limit hit"
         if now < t.cooldown_until:

@@ -32,6 +32,14 @@ agent dies. The colony liquidates, writes a tombstone and refuses to trade again
 3. The Risk Manager sizes the trade from the tightest of several caps. It can still say no.
 4. The Position Manager guards the position. The Scam Detector watches it tick by tick.
 
+### Strategy Arena: how the swarm finds strategies that work
+Eight strategy genomes (entry threshold, stop loss, two take-profit levels, trailing stop,
+max hold, size) trade **virtual** SOL on exactly the same live decisions and prices. Every
+hour they're ranked by `return − 2 × drawdown`, because losses kill the colony and so count
+double. The bottom quarter dies and is replaced by mutations of the top half. A champion
+that beats the live strategy across at least 2 rounds, **and is actually profitable**, is
+promoted to run the real treasury. A losing champion is never promoted.
+
 ### How the network develops
 - **ShadowBook:** every judged token, bought *or not*, is re-checked 5 minutes later.
   Agents whose calls beat the colony average gain reputation; the rest lose it.
@@ -56,6 +64,33 @@ agent dies. The colony liquidates, writes a tombstone and refuses to trade again
 
 Reckless settings (exposure >50%, risk per trade >5%) are rejected at startup.
 
+## Telegram control
+1. Create a bot with [@BotFather](https://t.me/BotFather) and put its token in `COLONY_TELEGRAM_BOT_TOKEN`.
+2. Start the colony and message your bot. It replies with your chat ID. Put that in
+   `COLONY_TELEGRAM_ALLOWED_CHAT_IDS` and restart. Nobody else can control it.
+
+| Command | |
+|---|---|
+| `/status` `/positions` `/trades 20` `/agents` `/arena` `/keys` `/config` | look |
+| `/pause` `/resume` | stop/start opening trades (open positions are still managed) |
+| `/set stop_loss_pct 0.12` | change a risk setting (re-validated; death floor can only go up) |
+| `/sellall confirm` | market-sell everything now and pause |
+| `/stop confirm` | sell everything and shut down |
+
+You get pushed alerts for every buy, partial, close, evolution, arena promotion,
+hibernation and death, plus an hourly status.
+
+## Spreading load across many API keys
+Every pooled provider takes a comma-separated list. Requests rotate across healthy keys,
+each key has its own rate limit, and keys that return 429/401/403 are rested automatically.
+An exhausted pool makes agents abstain (less confident), never reckless.
+
+```
+COLONY_RPC_URLS=https://mainnet.helius-rpc.com/?api-key=K1,https://mainnet.helius-rpc.com/?api-key=K2,https://...quiknode.pro/K3/
+COLONY_TWITTER_BEARER_TOKENS=T1,T2,T3
+```
+Check a provider's terms before stacking several free accounts; some forbid it.
+
 ## Run it
 
 ```bash
@@ -76,10 +111,12 @@ to re-test strategy changes on real history.
 
 Add good wallets (one per line) to `data/smart_wallets.txt` for the Whale Watcher.
 
-### Simulation results (5 seeds × 6h, adversarial market)
-The colony survived every run, with returns between **-6% and +3%**, exposure ≤10%, and
-roughly 50-115 trades per run. The simulator dumps *into* momentum on purpose, so this
-measures survival, not profit. Fees are a large drag on a 1 SOL bankroll.
+### Simulation results (5 seeds × 8h, adversarial market, hit-and-run defaults)
+The colony **survived every run**, finishing between **-8% and -5%**. Round-trip costs are
+about 8-9% (pump.fun fees, priority fees and a pessimistic 3% slippage on each side), and in
+this hostile simulator no strategy beats that, so the arena correctly promotes nothing.
+That is the honest baseline: **survival works, edge is unproven.** Finding edge is the job
+of paper trading on live data plus the design review in `docs/ARCHITECTURE.md`.
 
 ## Going live (if you insist)
 1. Paper-trade for weeks. Look at `data/journal-paper.jsonl`. Is it actually net positive after fees?
@@ -96,11 +133,14 @@ leaves `data/TOMBSTONE-<mode>`; `--revive` starts a new generation.
 colony/
   colony.py          orchestrator: event loop, council, learning, life & death
   learning.py        reputation-weighted council, shadow book
+  arena.py           strategy tournament: virtual books, evolution, promotion
+  telegram.py        owner-only Telegram control panel
   treasury.py        shared capital, positions, PnL
   market.py          blackboard of live token state
   agents/            scout, scam_detector, technicals, flow, sentiment,
                      risk_manager, position_manager, overseer
-  data/              pumpportal feed (+replay), providers (RugCheck, RPC, X), simulator
+  data/              pumpportal feed (+replay), providers (RugCheck, RPC, X), key pools, simulator
   execution/         paper (bonding-curve fills) and live (PumpPortal + solders)
 tests/
+docs/ARCHITECTURE.md design review brief: invariants, known weaknesses, open questions
 ```
