@@ -43,7 +43,10 @@ class Config:
     # Daily loss limit as a fraction of the day's starting equity -> hibernate until tomorrow.
     daily_loss_limit_pct: float = 0.10
     max_consecutive_losses: int = 4
+    max_trades_per_day: int = 150        # a runaway loop can't churn the treasury away in fees
+    max_order_failures: int = 5          # this many failed orders in a row -> pause new buys
     loss_cooldown_seconds: int = 1800
+    restart_grace_seconds: int = 120     # wait this long for prices of restored positions
 
     # ---- position sizing ---------------------------------------------------
     max_position_pct: float = 0.10       # max fraction of equity in one token

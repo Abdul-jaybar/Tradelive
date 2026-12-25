@@ -27,8 +27,10 @@ class RiskManager(Agent):
             return False, "hibernating: daily loss limit hit"
         if now < t.cooldown_until:
             return False, f"cooling down after {t.consecutive_losses} straight losses"
+        if t.trades_today >= self.cfg.max_trades_per_day:
+            return False, f"daily trade limit ({self.cfg.max_trades_per_day}) reached"
         max_pos = self.cfg.max_open_positions if self.fear() < 0.6 else max(1, self.cfg.max_open_positions // 2)
-        if len(t.positions) >= max_pos:
+        if len(t.positions) + len(self.colony.pending) >= max_pos:   # buys in flight count too
             return False, f"max open positions ({max_pos})"
         return True, "ok"
 

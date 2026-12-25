@@ -31,7 +31,8 @@ async def check_live_wallet(cfg, colony):
     bal = await colony.executor.sol_balance()
     logging.getLogger("colony").warning("LIVE wallet %s holds %.4f SOL; colony capital %.4f SOL",
                                         colony.executor.pubkey, bal, cfg.starting_capital_sol)
-    if bal < cfg.starting_capital_sol + 0.02:
+    # A restarted colony may hold less than it was born with; reconcile() trues its books up instead.
+    if not colony.state_file.exists() and bal < cfg.starting_capital_sol + 0.02:
         raise SystemExit("Wallet balance is below starting capital + gas buffer. Fund it or lower "
                          "COLONY_STARTING_CAPITAL_SOL.")
 

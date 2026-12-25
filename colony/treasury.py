@@ -21,6 +21,7 @@ class Treasury:
         self.consecutive_losses = 0
         self.cooldown_until = 0.0
         self.halted_until = 0.0
+        self.trades_today = 0
         self.dead = False
         self.death_reason = ""
         self.wins = 0
@@ -97,12 +98,14 @@ class Treasury:
     def state(self) -> dict:
         return {k: getattr(self, k) for k in (
             "cash", "realized_pnl", "fees_paid", "data_cost", "peak_equity", "day_key", "day_start_equity",
-            "consecutive_losses", "cooldown_until", "halted_until", "dead", "death_reason", "wins", "losses")} | {
+            "consecutive_losses", "cooldown_until", "halted_until", "trades_today", "dead", "death_reason", "wins", "losses")} | {
             "positions": [vars(p) for p in self.positions.values()], "saved_at": time.time()}
 
     def load(self, data: dict) -> None:
         for k, v in data.items():
             if k == "positions":
-                self.positions = {p["mint"]: Position(**p) for p in v}
+                # A sell in flight when the process died is over: clear the flag, or the
+                # position manager would skip this position forever.
+                self.positions = {p["mint"]: Position(**{**p, "closing": False}) for p in v}
             elif hasattr(self, k) and k != "saved_at":
                 setattr(self, k, v)

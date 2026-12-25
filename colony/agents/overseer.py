@@ -27,6 +27,13 @@ class Overseer(Agent):
         if day != t.day_key:
             t.day_key, t.day_start_equity = day, eq
             t.halted_until = 0.0
+            t.trades_today = 0
+
+        # Just after a restart, restored positions count as worthless until their first price arrives.
+        # Death is permanent, so give the feed a moment before judging the colony on that.
+        if now - self.colony.started_ts < cfg.restart_grace_seconds and \
+                any(m not in self.market.tokens for m in t.positions):
+            return
 
         if eq <= cfg.death_floor_sol:
             self.colony.die(f"equity {eq:.4f} SOL hit death floor {cfg.death_floor_sol} SOL")

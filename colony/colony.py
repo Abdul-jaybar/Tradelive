@@ -64,6 +64,9 @@ class Colony:
         self.generation = 0
 
         self.busy: set[str] = set()
+        # Buys sent but not yet settled, saved before the order goes out so a crash can't lose one.
+        self.pending: dict[str, dict] = {}
+        self.order_failures = 0
         self.tasks: set[asyncio.Task] = set()
         self.last_periodic = 0.0
         self.last_housekeeping = 0.0
@@ -110,6 +113,7 @@ class Colony:
     async def run(self):
         log.info("colony awakens: %s mode, %.3f SOL treasury, death floor %.3f SOL",
                  self.cfg.mode, self.treasury.cash, self.cfg.death_floor_sol)
+        await self.reconcile()
         try:
             async for ev in self.feed:
                 await self.handle(ev)
@@ -235,17 +239,23 @@ class Colony:
                 return
             if not self.treasury.reserve(size):
                 return
+            self.pending[mint] = {"symbol": st.info.symbol, "sol": size, "price": st.price, "ts": now}
+            self.save_state()
             fill = await self.executor.buy(mint, size)
             if not fill.ok or fill.tokens <= 0:
-                self.treasury.release(size)
                 log.warning("buy %s failed: %s", st.info.symbol, fill.error)
+                await self._settle_failed_buy(mint)
                 return
+            self.pending.pop(mint, None)
+            self.order_failures = 0
             st = self.market.tokens.get(mint) or st
             pos = Position(mint, st.info.symbol, fill.tokens, fill.tokens, fill.sol, st.price,
                            self.clock.now(), st.price,
                            voters={v.agent: v.score * v.confidence for v in votes if v.confidence > 0})
             self.treasury.open(pos, size, fill.sol, fill.fees)
             self.trades_opened += 1
+            self.treasury.trades_today += 1
+            self.save_state()
             top = sorted((v for v in votes if v.confidence > 0), key=lambda v: -abs(v.score * v.confidence))[:3]
             log.info("BUY %-8s %.4f SOL | consensus %+.2f (thr %.2f) | %s | %s", st.info.symbol, fill.sol,
                      decision.score, decision.threshold, why,
@@ -256,6 +266,77 @@ class Colony:
                            "score": decision.score, "votes": [vars(v) for v in votes], "ts": self.clock.now()})
         finally:
             self.busy.discard(mint)
+
+    async def _settle_failed_buy(self, mint: str) -> None:
+        """A failed live buy may still have landed (e.g. it confirmed after we stopped waiting).
+        Look at the chain before taking the money back; if we can't look, leave it for the next start."""
+        rec = self.pending[mint]
+        if self.executor.live:
+            try:
+                held = await self.executor.token_balance(mint)
+            except Exception as e:
+                log.error("can't check whether the %s buy landed (%s); pausing until a restart reconciles it",
+                          rec["symbol"], e)
+                self._pause(f"unknown fill on {rec['symbol']}: restart to reconcile")
+                return
+            if held > 0:
+                self.treasury.reserved -= rec["sol"]
+                self._adopt_fill(mint, held)
+                return
+        self.pending.pop(mint, None)
+        self.treasury.release(rec["sol"])
+        self.save_state()
+        self.order_failures += 1
+        if self.order_failures >= self.cfg.max_order_failures and not self.paused:
+            self._pause(f"{self.order_failures} orders in a row failed")
+
+    def _adopt_fill(self, mint: str, tokens: float) -> None:
+        """Turn a pending buy whose tokens are really in the wallet into a managed position."""
+        rec = self.pending.pop(mint)
+        self.treasury.positions[mint] = Position(mint, rec["symbol"], tokens, tokens, rec["sol"], rec["price"],
+                                                 rec["ts"], rec["price"])
+        self.feed.subscribe([mint])
+        log.warning("recovered buy of %s from the chain: %.0f tokens", rec["symbol"], tokens)
+        self.notify(f"🔎 recovered {rec['symbol']}: the buy had gone through")
+        self.save_state()
+
+    def _pause(self, why: str) -> None:
+        self.paused = True
+        log.error("pausing new trades: %s", why)
+        self.notify(f"⏸ Paused new trades: {why}. Open positions are still managed. /resume when fixed.")
+        self.save_state()
+
+    async def reconcile(self) -> None:
+        """Run once at startup: make the books match reality after a crash or manual wallet changes.
+        Every correction errs towards believing the colony owns less. In live mode an unreachable RPC
+        raises, because trading on unverified books is trading blind."""
+        t = self.treasury
+        if not self.executor.live:
+            for rec in self.pending.values():      # paper orders fill instantly or not at all
+                t.cash += rec["sol"]
+            self.pending.clear()
+            self.save_state()
+            return
+        for mint in list(self.pending):
+            held = await self.executor.token_balance(mint)
+            if held > 0:
+                self._adopt_fill(mint, held)
+            else:
+                t.cash += self.pending.pop(mint)["sol"]
+        for mint, pos in list(t.positions.items()):
+            held = await self.executor.token_balance(mint)
+            if held <= 0:
+                log.warning("%s is no longer in the wallet; booking it as closed for nothing", pos.symbol)
+                rec = t.reduce(mint, pos.tokens, 0.0, 0.0, self.clock.now(), "missing on-chain at startup")
+                self._journal({"event": "close", **rec})
+            elif held < pos.tokens * 0.999:
+                log.warning("%s: wallet holds %.0f tokens, books said %.0f; using the wallet", pos.symbol, held, pos.tokens)
+                pos.tokens = held
+        spendable = max(0.0, await self.executor.sol_balance() - self.cfg.fee_reserve_sol)
+        if spendable < t.cash:
+            log.warning("wallet can only spend %.4f SOL, books said %.4f; using the wallet", spendable, t.cash)
+            t.cash = spendable
+        self.save_state()
 
     async def manage(self, mint: str) -> None:
         plan = self.pm.exit_plan(mint)
@@ -410,6 +491,7 @@ class Colony:
         data = {"treasury": self.treasury.state(), "reputation": self.council.reputation,
                 "genomes": {a.name: a.genome for a in self.techs}, "scam": self.scam.state(),
                 "generation": self.generation, "overrides": self.overrides, "paused": self.paused,
+                "pending": self.pending,
                 "arena": self.arena.state()}
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=1, default=str))
@@ -424,6 +506,7 @@ class Colony:
                 setattr(self.cfg, k, v)
         self.overrides = data.get("overrides", {})
         self.paused = data.get("paused", False)
+        self.pending = data.get("pending", {})
         self.arena.load(data.get("arena", {}))
         self.treasury.load(data.get("treasury", {}))
         self.council.reputation = data.get("reputation", {})

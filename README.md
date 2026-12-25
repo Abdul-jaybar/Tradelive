@@ -59,6 +59,8 @@ promoted to run the real treasury. A losing champion is never promoted.
 | Liquidity cap | ≤3% of the real SOL in the bonding curve |
 | Daily loss limit | -10% → hibernate until UTC midnight |
 | Losing streak | 4 losses → 30 min cooldown |
+| Daily trade cap | 150 buys a day, so a runaway loop can't churn the treasury away in fees |
+| Failing orders | 5 failed orders in a row → new buys pause until you `/resume` |
 | Fear | Size × (1-fear)², entry bar +0.30 at max fear, half the max positions when critical |
 | Costs | pump.fun fee, priority fees, slippage and data-stream fees all come out of the treasury |
 
@@ -123,6 +125,11 @@ of paper trading on live data plus the design review in `docs/ARCHITECTURE.md`.
 2. Use a **fresh burner wallet**. Fund it with only what you can lose, plus about 0.05 SOL for gas.
 3. Set `COLONY_WALLET_PRIVATE_KEY` and `COLONY_LIVE_CONFIRMATION=I_ACCEPT_REAL_LOSSES`.
 4. Use a paid or free-tier RPC (Helius etc.). The public RPC will drop transactions.
+
+**Crashes and restarts.** Every buy is written to disk before the order goes out. When the
+colony starts again it compares its books with the wallet: a buy that landed is picked up, a
+position that is gone is closed, and cash is cut to what the wallet can really spend. If the RPC
+can't be reached it refuses to start rather than trade on books it can't check.
 
 Live orders are built by PumpPortal's `trade-local` API and signed **locally**, so your key
 never leaves the machine. Fills are measured from on-chain balance changes. A dead colony

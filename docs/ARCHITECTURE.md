@@ -77,7 +77,9 @@ evaluations and orders as asyncio tasks so a slow API can never stall stop-losse
 6. Runtime config changes (Telegram `/set`, arena promotion) pass `Config.validate()`;
    the death floor can only move up from Telegram.
 7. Only allow-listed Telegram chat IDs can issue commands.
-8. The private key never leaves the process. Live mode needs an explicit consent string.
+8. A buy is on disk before its order is sent. On startup the wallet wins over the books, and live
+   mode doesn't start if the wallet can't be read.
+9. The private key never leaves the process. Live mode needs an explicit consent string.
 
 Tests in `tests/` cover each of these.
 
@@ -118,9 +120,11 @@ Tests in `tests/` cover each of these.
 - Live executor is untested on mainnet. Fill accounting uses SOL balance deltas, which
   include rent for new token accounts.
 - PumpPortal `pool: "auto"` adds latency. No Jito bundles or priority-fee auto-tuning.
-- Single process, single websocket. A crash between a fill and `save_state` can lose a
-  position record (live mode would still hold the tokens on-chain; there is no reconciliation
-  on startup yet).
+- Single process, single websocket. Buys are saved as `pending` before the order goes out and
+  `Colony.reconcile()` settles them against the wallet on startup, but this is tested only with a
+  fake chain. A position reconciled away is booked at zero proceeds, because the real ones are unknown.
+- A partial sell that lands while the process dies is only noticed as a smaller balance on restart,
+  so its proceeds show up in cash but not in that trade's PnL.
 - Trade stream costs scale with how many tokens we watch. Pre-filtering is basic.
 
 ## 6. Questions for the reviewer
@@ -130,6 +134,6 @@ Tests in `tests/` cover each of these.
 3. Is fear-scaling `(1 − fear)²` with a floor of 0.25 too aggressive or too timid?
 4. Which additional free data would add the most edge per API call?
 5. How should the arena avoid promoting lucky noise (bootstrap CIs? minimum trades × rounds?)
-6. What must exist before live mode is reasonable (reconciliation, kill switch on RPC failure,
-   max daily trades, slippage monitoring)?
+6. What else must exist before live mode is reasonable? Reconciliation, a pause on repeated order
+   failures and a daily trade cap are in. Slippage monitoring is not.
 7. Where can a single bug drain the treasury despite the invariants?

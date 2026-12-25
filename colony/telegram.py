@@ -18,7 +18,7 @@ SETTABLE = {
     "entry_threshold", "stop_loss_pct", "take_profits", "trailing_stop_pct", "max_hold_seconds",
     "stale_seconds", "max_open_positions", "risk_per_trade_pct", "max_position_pct", "max_exposure_pct",
     "min_position_sol", "daily_loss_limit_pct", "death_floor_sol", "arena_auto_promote",
-    "telegram_status_every_seconds",
+    "telegram_status_every_seconds", "max_trades_per_day",
 }
 
 HELP = """🐜 Colony control
@@ -158,9 +158,9 @@ class TelegramController:
             key, val = args
             if key not in SETTABLE:
                 return f"❌ {key} can't be changed from Telegram."
-            if key == "death_floor_sol" and float(val) < self.cfg.death_floor_sol:
-                return "❌ The death floor can only be raised, never lowered."
             try:
+                if key == "death_floor_sol" and float(val) < self.cfg.death_floor_sol:
+                    return "❌ The death floor can only be raised, never lowered."
                 col.apply_override(key, val)
             except (ValueError, TypeError) as e:
                 return f"❌ rejected: {e}"
@@ -173,6 +173,7 @@ class TelegramController:
             if t.dead:
                 return "💀 The colony is dead. It can't be resumed."
             col.paused = False
+            col.order_failures = 0
             col.save_state()
             return "▶️ Resumed."
         if cmd == "/sellall":
